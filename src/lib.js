@@ -37,11 +37,60 @@
     const items = collectByKey(response, "playlistVideoRenderer")
       .map(toPlaylistItem)
       .filter((item) => item.videoId !== null);
+    // The token may sit directly under continuationEndpoint.continuationCommand
+    // or be wrapped in commandExecutorCommand.commands[], so search recursively.
     const continuation =
       collectByKey(response, "continuationItemRenderer")
-        .map((renderer) => renderer?.continuationEndpoint?.continuationCommand?.token)
+        .flatMap((renderer) => collectByKey(renderer, "continuationCommand"))
+        .map((command) => command?.token)
         .find((token) => typeof token === "string") ?? null;
     return { items, continuation };
+  }
+
+  function firstInteger(textObject) {
+    const text = textObject?.simpleText ?? (textObject?.runs ?? []).map((run) => run.text).join("");
+    const match = text.replace(/[.,\s]/g, "").match(/\d+/);
+    if (match) return Number(match[0]);
+    return null;
+  }
+
+  function extractVideoCount(response) {
+    const candidates = [
+      ...collectByKey(response, "numVideosText"),
+      ...collectByKey(response, "videoCountText"),
+    ];
+    for (const candidate of candidates) {
+      const count = firstInteger(candidate);
+      if (count !== null) return count;
+    }
+    return null;
+  }
+
+  function extractHiddenVideoCount(response) {
+    const alerts = [
+      ...collectByKey(response, "alertRenderer"),
+      ...collectByKey(response, "alertWithButtonRenderer"),
+    ];
+    let hidden = 0;
+    for (const alert of alerts) {
+      const count = firstInteger(alert?.text);
+      if (count !== null) hidden += count;
+    }
+    return hidden;
+  }
+
+  // Playlist pages always hold FULL_PAGE_SIZE items except the last one. A
+  // pagination failure therefore always stops right after a full page, while
+  // a genuine end of list is reached on a short page — any count gap left at
+  // that point can only be unavailable videos the header count includes.
+  const FULL_PAGE_SIZE = 100;
+
+  function isLoadIncomplete(summary) {
+    const { loadedCount, hiddenCount, expectedCount, lastPageSize } = summary;
+    if (expectedCount === null) return false;
+    if (loadedCount === 0) return expectedCount > 0;
+    if (loadedCount + hiddenCount >= expectedCount) return false;
+    return lastPageSize === FULL_PAGE_SIZE;
   }
 
   function sortByDuration(items, direction) {
@@ -75,5 +124,13 @@
     return moves;
   }
 
-  return { collectByKey, extractItemsAndContinuation, sortByDuration, planMoves };
+  return {
+    collectByKey,
+    extractItemsAndContinuation,
+    extractVideoCount,
+    extractHiddenVideoCount,
+    isLoadIncomplete,
+    sortByDuration,
+    planMoves,
+  };
 });

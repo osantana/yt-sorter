@@ -113,6 +113,112 @@ test("extractItemsAndContinuation returns null continuation on the last page", (
   assert.equal(items[0].lengthSeconds, 5);
 });
 
+test("extractItemsAndContinuation finds tokens wrapped in commandExecutorCommand", () => {
+  const response = {
+    contents: [
+      {
+        continuationItemRenderer: {
+          continuationEndpoint: {
+            commandExecutorCommand: {
+              commands: [
+                { signalServiceEndpoint: { signal: "GET_UNSEEN_NOTIFICATION_COUNT" } },
+                { continuationCommand: { token: "wrapped-token", request: "CONTINUATION_REQUEST_TYPE_BROWSE" } },
+              ],
+            },
+          },
+        },
+      },
+    ],
+  };
+  assert.equal(lib.extractItemsAndContinuation(response).continuation, "wrapped-token");
+});
+
+test("extractVideoCount reads the count from numVideosText runs", () => {
+  const response = {
+    header: { playlistHeaderRenderer: { numVideosText: { runs: [{ text: "600" }, { text: " videos" }] } } },
+  };
+  assert.equal(lib.extractVideoCount(response), 600);
+});
+
+test("extractVideoCount handles simpleText with thousands separators", () => {
+  const response = {
+    metadata: { videoCountText: { simpleText: "1,234 videos" } },
+  };
+  assert.equal(lib.extractVideoCount(response), 1234);
+});
+
+test("extractVideoCount returns null when no count is present", () => {
+  assert.equal(lib.extractVideoCount({ contents: [] }), null);
+});
+
+test("extractHiddenVideoCount reads the unavailable-videos alert", () => {
+  const response = {
+    alerts: [
+      {
+        alertWithButtonRenderer: {
+          type: "ALERT_TYPE_INFO",
+          text: { runs: [{ text: "3 unavailable videos are hidden" }] },
+        },
+      },
+    ],
+  };
+  assert.equal(lib.extractHiddenVideoCount(response), 3);
+});
+
+test("extractHiddenVideoCount handles simpleText alerts and sums multiple alerts", () => {
+  const response = {
+    alerts: [
+      { alertRenderer: { text: { simpleText: "2 unavailable videos are hidden" } } },
+      { alertWithButtonRenderer: { text: { runs: [{ text: "1 private video is hidden" }] } } },
+    ],
+  };
+  assert.equal(lib.extractHiddenVideoCount(response), 3);
+});
+
+test("extractHiddenVideoCount returns zero without alerts", () => {
+  assert.equal(lib.extractHiddenVideoCount({ contents: [] }), 0);
+});
+
+test("isLoadIncomplete accepts a short last page with unreported hidden videos", () => {
+  // 618 declared, 615 loaded, no hidden-videos alert, genuine end (15-item page).
+  assert.equal(
+    lib.isLoadIncomplete({ loadedCount: 615, hiddenCount: 0, expectedCount: 618, lastPageSize: 15 }),
+    false,
+  );
+});
+
+test("isLoadIncomplete accepts when hidden videos account for the gap", () => {
+  assert.equal(
+    lib.isLoadIncomplete({ loadedCount: 615, hiddenCount: 3, expectedCount: 618, lastPageSize: 100 }),
+    false,
+  );
+});
+
+test("isLoadIncomplete rejects a shortfall ending on a full page", () => {
+  assert.equal(
+    lib.isLoadIncomplete({ loadedCount: 600, hiddenCount: 0, expectedCount: 618, lastPageSize: 100 }),
+    true,
+  );
+  assert.equal(
+    lib.isLoadIncomplete({ loadedCount: 100, hiddenCount: 0, expectedCount: 618, lastPageSize: 100 }),
+    true,
+  );
+});
+
+test("isLoadIncomplete rejects an empty load of a non-empty playlist", () => {
+  assert.equal(
+    lib.isLoadIncomplete({ loadedCount: 0, hiddenCount: 0, expectedCount: 618, lastPageSize: 0 }),
+    true,
+  );
+});
+
+test("isLoadIncomplete accepts when the declared count is unknown", () => {
+  assert.equal(
+    lib.isLoadIncomplete({ loadedCount: 100, hiddenCount: 0, expectedCount: null, lastPageSize: 100 }),
+    false,
+  );
+});
+
 test("extractItemsAndContinuation drops renderers without a videoId", () => {
   const response = {
     contents: [{ playlistVideoRenderer: { setVideoId: "s1" } }],

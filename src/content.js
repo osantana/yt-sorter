@@ -25,6 +25,8 @@
     stopped: "Stopped. Reloading…",
     notSignedIn: "Sign in to YouTube to sort playlists.",
     notEditable: "This playlist cannot be edited from your account.",
+    incompleteLoad: (loaded, total) =>
+      `Only ${loaded} of ${total} videos could be loaded, so the playlist was left unchanged. Reload the page and try again.`,
     pageDataUnavailable: "Could not read the YouTube page configuration. Reload the page and try again.",
     requestFailed: (status) => `YouTube request failed (HTTP ${status}). Try again later.`,
     moveFailed: "YouTube rejected a reorder request. Try again later.",
@@ -93,7 +95,13 @@
   async function fetchAllPlaylistItems(playlistId, onProgress) {
     const items = [];
     const seenTokens = new Set();
-    let page = lib.extractItemsAndContinuation(await innertubePost("browse", { browseId: `VL${playlistId}` }));
+    const firstResponse = await innertubePost("browse", { browseId: `VL${playlistId}` });
+    // The header count includes unavailable (deleted/private) videos that the
+    // item list omits; YouTube reports how many are hidden in an alert.
+    const expectedCount = lib.extractVideoCount(firstResponse);
+    const hiddenCount = lib.extractHiddenVideoCount(firstResponse);
+    let page = lib.extractItemsAndContinuation(firstResponse);
+    let lastPageSize = page.items.length;
     items.push(...page.items);
     onProgress(items.length);
 
@@ -101,10 +109,11 @@
       seenTokens.add(page.continuation);
       page = lib.extractItemsAndContinuation(await innertubePost("browse", { continuation: page.continuation }));
       if (page.items.length === 0) break;
+      lastPageSize = page.items.length;
       items.push(...page.items);
       onProgress(items.length);
     }
-    return items;
+    return { items, expectedCount, hiddenCount, lastPageSize };
   }
 
   async function moveVideo(playlistId, move) {
@@ -134,9 +143,12 @@
     state.stopRequested = false;
     ui.setRunning(true);
     try {
-      const items = await fetchAllPlaylistItems(playlistId, (count) => {
+      const { items, expectedCount, hiddenCount, lastPageSize } = await fetchAllPlaylistItems(playlistId, (count) => {
         ui.setStatus(STRINGS.loadingPlaylist(count));
       });
+      if (lib.isLoadIncomplete({ loadedCount: items.length, hiddenCount, expectedCount, lastPageSize })) {
+        throw new SorterError(STRINGS.incompleteLoad(items.length + hiddenCount, expectedCount));
+      }
       if (items.some((item) => item.setVideoId === null)) throw new SorterError(STRINGS.notEditable);
 
       const target = lib.sortByDuration(items, direction);
