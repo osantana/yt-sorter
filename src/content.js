@@ -88,14 +88,32 @@
       },
       body: JSON.stringify({ context, ...payload }),
     });
-    if (!response.ok) throw new SorterError(STRINGS.requestFailed(response.status));
+    if (!response.ok) {
+      const error = new SorterError(STRINGS.requestFailed(response.status));
+      error.retryable = true;
+      throw error;
+    }
     return response.json();
+  }
+
+  // Retries rate limits (HTTP 429/5xx) and network drops with exponential
+  // backoff: 2s, 4s, 8s, 16s. Sign-in and page-config errors fail fast.
+  async function withRetry(operation) {
+    for (let attempt = 0; ; attempt++) {
+      try {
+        return await operation();
+      } catch (error) {
+        const retryable = !(error instanceof SorterError) || error.retryable === true;
+        if (!retryable || attempt >= 4 || state.stopRequested) throw error;
+        await delay(RETRY_DELAY_MS * 2 ** attempt);
+      }
+    }
   }
 
   async function fetchAllPlaylistItems(playlistId, onProgress) {
     const items = [];
     const seenTokens = new Set();
-    const firstResponse = await innertubePost("browse", { browseId: `VL${playlistId}` });
+    const firstResponse = await withRetry(() => innertubePost("browse", { browseId: `VL${playlistId}` }));
     // The header count includes unavailable (deleted/private) videos that the
     // item list omits; YouTube reports how many are hidden in an alert.
     const expectedCount = lib.extractVideoCount(firstResponse);
@@ -107,7 +125,8 @@
 
     while (page.continuation && !seenTokens.has(page.continuation)) {
       seenTokens.add(page.continuation);
-      page = lib.extractItemsAndContinuation(await innertubePost("browse", { continuation: page.continuation }));
+      const token = page.continuation;
+      page = lib.extractItemsAndContinuation(await withRetry(() => innertubePost("browse", { continuation: token })));
       if (page.items.length === 0) break;
       lastPageSize = page.items.length;
       items.push(...page.items);
@@ -122,16 +141,10 @@
       action.movedSetVideoIdPredecessor = move.predecessorSetVideoId;
     }
     const response = await innertubePost("browse/edit_playlist", { playlistId, actions: [action] });
-    if (response.status !== "STATUS_SUCCEEDED") throw new SorterError(STRINGS.moveFailed);
-  }
-
-  async function moveVideoWithRetry(playlistId, move) {
-    try {
-      await moveVideo(playlistId, move);
-    } catch (firstAttemptError) {
-      if (state.stopRequested) throw firstAttemptError;
-      await delay(RETRY_DELAY_MS);
-      await moveVideo(playlistId, move);
+    if (response.status !== "STATUS_SUCCEEDED") {
+      const error = new SorterError(STRINGS.moveFailed);
+      error.retryable = true;
+      throw error;
     }
   }
 
@@ -167,7 +180,7 @@
           setTimeout(() => location.reload(), RELOAD_DELAY_MS);
           return;
         }
-        await moveVideoWithRetry(playlistId, moves[index]);
+        await withRetry(() => moveVideo(playlistId, moves[index]));
         ui.setStatus(STRINGS.moving(index + 1, moves.length));
         await delay(MOVE_DELAY_MS);
       }
