@@ -18,6 +18,13 @@
     shortestFirst: "Shortest first",
     longestFirst: "Longest first",
     stop: "Stop",
+    checkingUnavailable: "Checking for unavailable videos…",
+    noUnavailable: "No unavailable videos found.",
+    unavailableFound: (titles) => `${titles.length} unavailable: ${titles.join(" · ")}`,
+    removeUnavailable: "Remove unavailable",
+    confirmRemove: (count) => `Remove ${count} unavailable videos from this playlist? This cannot be undone.`,
+    removing: (done, total) => `Removing… ${done}/${total}`,
+    removed: (count) => `Removed ${count} videos. Reloading…`,
     loadingPlaylist: (count) => `Loading playlist… ${count} videos found`,
     moving: (done, total) => `Moving videos… ${done}/${total}`,
     alreadySorted: "Playlist is already in this order.",
@@ -110,10 +117,16 @@
     }
   }
 
-  async function fetchAllPlaylistItems(playlistId, onProgress) {
+  // "wgYCCAA=" is the protobuf flag YouTube itself sends to include
+  // unavailable (deleted/private) entries in the playlist listing.
+  const SHOW_UNAVAILABLE_PARAMS = "wgYCCAA=";
+
+  async function fetchAllPlaylistItems(playlistId, onProgress, includeUnavailable = false) {
     const items = [];
     const seenTokens = new Set();
-    const firstResponse = await withRetry(() => innertubePost("browse", { browseId: `VL${playlistId}` }));
+    const browseBody = { browseId: `VL${playlistId}` };
+    if (includeUnavailable) browseBody.params = SHOW_UNAVAILABLE_PARAMS;
+    const firstResponse = await withRetry(() => innertubePost("browse", browseBody));
     // The header count includes unavailable (deleted/private) videos that the
     // item list omits; YouTube reports how many are hidden in an alert.
     const expectedCount = lib.extractVideoCount(firstResponse);
@@ -135,17 +148,21 @@
     return { items, expectedCount, hiddenCount, lastPageSize };
   }
 
-  async function moveVideo(playlistId, move) {
-    const action = { action: "ACTION_MOVE_VIDEO_AFTER", setVideoId: move.setVideoId };
-    if (move.predecessorSetVideoId !== null) {
-      action.movedSetVideoIdPredecessor = move.predecessorSetVideoId;
-    }
+  async function editPlaylist(playlistId, action) {
     const response = await innertubePost("browse/edit_playlist", { playlistId, actions: [action] });
     if (response.status !== "STATUS_SUCCEEDED") {
       const error = new SorterError(STRINGS.moveFailed);
       error.retryable = true;
       throw error;
     }
+  }
+
+  async function moveVideo(playlistId, move) {
+    const action = { action: "ACTION_MOVE_VIDEO_AFTER", setVideoId: move.setVideoId };
+    if (move.predecessorSetVideoId !== null) {
+      action.movedSetVideoIdPredecessor = move.predecessorSetVideoId;
+    }
+    await editPlaylist(playlistId, action);
   }
 
   async function runSort(direction, ui) {
@@ -196,6 +213,45 @@
     }
   }
 
+  async function runRemoveUnavailable(ui) {
+    const playlistId = currentPlaylistId();
+    if (playlistId === null || state.running) return;
+
+    state.running = true;
+    state.stopRequested = false;
+    ui.setRunning(true);
+    try {
+      ui.setStatus(STRINGS.checkingUnavailable);
+      const { items } = await fetchAllPlaylistItems(playlistId, () => {}, true);
+      const unavailable = items.filter((item) => item.lengthSeconds === null);
+      if (unavailable.length === 0) {
+        ui.setStatus(STRINGS.noUnavailable);
+        return;
+      }
+      if (unavailable.some((item) => item.setVideoId === null)) throw new SorterError(STRINGS.notEditable);
+      ui.setStatus(STRINGS.unavailableFound(unavailable.map((item) => item.title || item.videoId)));
+      if (!window.confirm(STRINGS.confirmRemove(unavailable.length))) return;
+
+      for (let index = 0; index < unavailable.length; index++) {
+        if (state.stopRequested) break;
+        await withRetry(() =>
+          editPlaylist(playlistId, { action: "ACTION_REMOVE_VIDEO", setVideoId: unavailable[index].setVideoId }),
+        );
+        ui.setStatus(STRINGS.removing(index + 1, unavailable.length));
+        await delay(MOVE_DELAY_MS);
+      }
+
+      ui.setStatus(STRINGS.removed(unavailable.length));
+      setTimeout(() => location.reload(), RELOAD_DELAY_MS);
+    } catch (error) {
+      console.error("[yt-playlist-duration-sorter]", error);
+      ui.setStatus(error instanceof SorterError ? error.message : STRINGS.moveFailed);
+    } finally {
+      state.running = false;
+      ui.setRunning(false);
+    }
+  }
+
   function injectStyles() {
     const style = document.createElement("style");
     style.textContent = `
@@ -236,6 +292,11 @@
         opacity: 0.5;
         cursor: default;
       }
+      .ytpds-remove {
+        width: 100%;
+        margin-top: 8px;
+        background: #f9ab00;
+      }
       .ytpds-stop {
         display: none;
         width: 100%;
@@ -275,6 +336,10 @@
     descButton.className = "ytpds-button";
     descButton.textContent = STRINGS.longestFirst;
 
+    const removeButton = document.createElement("button");
+    removeButton.className = "ytpds-button ytpds-remove";
+    removeButton.textContent = STRINGS.removeUnavailable;
+
     const stopButton = document.createElement("button");
     stopButton.className = "ytpds-button ytpds-stop";
     stopButton.textContent = STRINGS.stop;
@@ -283,7 +348,7 @@
     status.className = "ytpds-status";
 
     buttons.append(ascButton, descButton);
-    panel.append(title, buttons, stopButton, status);
+    panel.append(title, buttons, removeButton, stopButton, status);
     document.body.appendChild(panel);
 
     const ui = {
@@ -294,6 +359,7 @@
         panel.dataset.running = String(running);
         ascButton.disabled = running;
         descButton.disabled = running;
+        removeButton.disabled = running;
       },
       updateVisibility() {
         panel.hidden = currentPlaylistId() === null;
@@ -303,6 +369,7 @@
 
     ascButton.addEventListener("click", () => runSort("asc", ui));
     descButton.addEventListener("click", () => runSort("desc", ui));
+    removeButton.addEventListener("click", () => runRemoveUnavailable(ui));
     stopButton.addEventListener("click", () => {
       state.stopRequested = true;
     });
