@@ -1,0 +1,8 @@
+{
+  "extensionName": {
+    "message": "YouTube Playlist Duration Sorter"
+  },
+  "extensionDescription": {
+    "message": "Sort YouTube playlists (including Watch Later) by video duration, permanently reordering the videos."
+  }
+}

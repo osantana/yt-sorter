@@ -1,0 +1,300 @@
+(() => {
+  "use strict";
+
+  if (globalThis.__ytPlaylistDurationSorterLoaded) return;
+  globalThis.__ytPlaylistDurationSorterLoaded = true;
+
+  const lib = globalThis.YTPlaylistDurationSorter;
+
+  const MOVE_DELAY_MS = 350;
+  const RETRY_DELAY_MS = 2000;
+  const RELOAD_DELAY_MS = 1200;
+
+  // UI strings are centralized here as i18n preparation. chrome.i18n is not
+  // reachable from a MAIN-world content script, so a future locale switch only
+  // has to replace this table (see README).
+  const STRINGS = {
+    panelTitle: "Sort by duration",
+    shortestFirst: "Shortest first",
+    longestFirst: "Longest first",
+    stop: "Stop",
+    loadingPlaylist: (count) => `Loading playlist… ${count} videos found`,
+    moving: (done, total) => `Moving videos… ${done}/${total}`,
+    alreadySorted: "Playlist is already in this order.",
+    done: "Done. Reloading…",
+    stopped: "Stopped. Reloading…",
+    notSignedIn: "Sign in to YouTube to sort playlists.",
+    notEditable: "This playlist cannot be edited from your account.",
+    pageDataUnavailable: "Could not read the YouTube page configuration. Reload the page and try again.",
+    requestFailed: (status) => `YouTube request failed (HTTP ${status}). Try again later.`,
+    moveFailed: "YouTube rejected a reorder request. Try again later.",
+  };
+
+  class SorterError extends Error {}
+
+  const state = {
+    running: false,
+    stopRequested: false,
+  };
+
+  function delay(ms) {
+    return new Promise((resolve) => setTimeout(resolve, ms));
+  }
+
+  function currentPlaylistId() {
+    if (location.pathname !== "/playlist") return null;
+    return new URLSearchParams(location.search).get("list");
+  }
+
+  function getYtConfig(key) {
+    return globalThis.ytcfg?.get?.(key);
+  }
+
+  function getSapisid() {
+    const cookies = document.cookie.split("; ");
+    for (const name of ["SAPISID", "__Secure-3PAPISID"]) {
+      const cookie = cookies.find((entry) => entry.startsWith(`${name}=`));
+      if (cookie) return cookie.slice(name.length + 1);
+    }
+    return null;
+  }
+
+  async function buildAuthorizationHeader(sapisid) {
+    const timestamp = Math.floor(Date.now() / 1000);
+    const input = new TextEncoder().encode(`${timestamp} ${sapisid} ${location.origin}`);
+    const digest = await crypto.subtle.digest("SHA-1", input);
+    const hex = [...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, "0")).join("");
+    return `SAPISIDHASH ${timestamp}_${hex}`;
+  }
+
+  async function innertubePost(path, payload) {
+    const apiKey = getYtConfig("INNERTUBE_API_KEY");
+    const context = getYtConfig("INNERTUBE_CONTEXT");
+    if (!apiKey || !context) throw new SorterError(STRINGS.pageDataUnavailable);
+
+    const sapisid = getSapisid();
+    if (!sapisid) throw new SorterError(STRINGS.notSignedIn);
+
+    const response = await fetch(`${location.origin}/youtubei/v1/${path}?key=${apiKey}`, {
+      method: "POST",
+      credentials: "same-origin",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: await buildAuthorizationHeader(sapisid),
+        "X-Origin": location.origin,
+        "X-Goog-AuthUser": String(getYtConfig("SESSION_INDEX") ?? "0"),
+      },
+      body: JSON.stringify({ context, ...payload }),
+    });
+    if (!response.ok) throw new SorterError(STRINGS.requestFailed(response.status));
+    return response.json();
+  }
+
+  async function fetchAllPlaylistItems(playlistId, onProgress) {
+    const items = [];
+    const seenTokens = new Set();
+    let page = lib.extractItemsAndContinuation(await innertubePost("browse", { browseId: `VL${playlistId}` }));
+    items.push(...page.items);
+    onProgress(items.length);
+
+    while (page.continuation && !seenTokens.has(page.continuation)) {
+      seenTokens.add(page.continuation);
+      page = lib.extractItemsAndContinuation(await innertubePost("browse", { continuation: page.continuation }));
+      if (page.items.length === 0) break;
+      items.push(...page.items);
+      onProgress(items.length);
+    }
+    return items;
+  }
+
+  async function moveVideo(playlistId, move) {
+    const action = { action: "ACTION_MOVE_VIDEO_AFTER", setVideoId: move.setVideoId };
+    if (move.predecessorSetVideoId !== null) {
+      action.movedSetVideoIdPredecessor = move.predecessorSetVideoId;
+    }
+    const response = await innertubePost("browse/edit_playlist", { playlistId, actions: [action] });
+    if (response.status !== "STATUS_SUCCEEDED") throw new SorterError(STRINGS.moveFailed);
+  }
+
+  async function moveVideoWithRetry(playlistId, move) {
+    try {
+      await moveVideo(playlistId, move);
+    } catch (firstAttemptError) {
+      if (state.stopRequested) throw firstAttemptError;
+      await delay(RETRY_DELAY_MS);
+      await moveVideo(playlistId, move);
+    }
+  }
+
+  async function runSort(direction, ui) {
+    const playlistId = currentPlaylistId();
+    if (playlistId === null || state.running) return;
+
+    state.running = true;
+    state.stopRequested = false;
+    ui.setRunning(true);
+    try {
+      const items = await fetchAllPlaylistItems(playlistId, (count) => {
+        ui.setStatus(STRINGS.loadingPlaylist(count));
+      });
+      if (items.some((item) => item.setVideoId === null)) throw new SorterError(STRINGS.notEditable);
+
+      const target = lib.sortByDuration(items, direction);
+      const moves = lib.planMoves(
+        items.map((item) => item.setVideoId),
+        target.map((item) => item.setVideoId),
+      );
+      if (moves.length === 0) {
+        ui.setStatus(STRINGS.alreadySorted);
+        return;
+      }
+
+      for (let index = 0; index < moves.length; index++) {
+        if (state.stopRequested) {
+          ui.setStatus(STRINGS.stopped);
+          setTimeout(() => location.reload(), RELOAD_DELAY_MS);
+          return;
+        }
+        await moveVideoWithRetry(playlistId, moves[index]);
+        ui.setStatus(STRINGS.moving(index + 1, moves.length));
+        await delay(MOVE_DELAY_MS);
+      }
+
+      ui.setStatus(STRINGS.done);
+      setTimeout(() => location.reload(), RELOAD_DELAY_MS);
+    } catch (error) {
+      console.error("[yt-playlist-duration-sorter]", error);
+      ui.setStatus(error instanceof SorterError ? error.message : STRINGS.moveFailed);
+    } finally {
+      state.running = false;
+      ui.setRunning(false);
+    }
+  }
+
+  function injectStyles() {
+    const style = document.createElement("style");
+    style.textContent = `
+      .ytpds-panel {
+        position: fixed;
+        right: 16px;
+        bottom: 16px;
+        z-index: 2400;
+        width: 232px;
+        padding: 12px 14px;
+        border: 1px solid rgba(255, 255, 255, 0.2);
+        border-radius: 12px;
+        background: rgba(15, 15, 15, 0.95);
+        color: #fff;
+        font: 500 13px/1.4 Roboto, Arial, sans-serif;
+        box-shadow: 0 4px 24px rgba(0, 0, 0, 0.4);
+      }
+      .ytpds-title {
+        margin-bottom: 8px;
+        font-size: 14px;
+        font-weight: 700;
+      }
+      .ytpds-buttons {
+        display: flex;
+        gap: 8px;
+      }
+      .ytpds-button {
+        flex: 1;
+        padding: 6px 8px;
+        border: none;
+        border-radius: 8px;
+        background: #3ea6ff;
+        color: #0f0f0f;
+        font: inherit;
+        cursor: pointer;
+      }
+      .ytpds-button:disabled {
+        opacity: 0.5;
+        cursor: default;
+      }
+      .ytpds-stop {
+        display: none;
+        width: 100%;
+        margin-top: 8px;
+        background: #f28b82;
+      }
+      .ytpds-panel[data-running="true"] .ytpds-stop {
+        display: block;
+      }
+      .ytpds-status {
+        min-height: 18px;
+        margin-top: 8px;
+        color: #aaa;
+        font-weight: 400;
+      }
+    `;
+    document.head.appendChild(style);
+  }
+
+  function buildPanel() {
+    const panel = document.createElement("div");
+    panel.className = "ytpds-panel";
+    panel.hidden = true;
+
+    const title = document.createElement("div");
+    title.className = "ytpds-title";
+    title.textContent = STRINGS.panelTitle;
+
+    const buttons = document.createElement("div");
+    buttons.className = "ytpds-buttons";
+
+    const ascButton = document.createElement("button");
+    ascButton.className = "ytpds-button";
+    ascButton.textContent = STRINGS.shortestFirst;
+
+    const descButton = document.createElement("button");
+    descButton.className = "ytpds-button";
+    descButton.textContent = STRINGS.longestFirst;
+
+    const stopButton = document.createElement("button");
+    stopButton.className = "ytpds-button ytpds-stop";
+    stopButton.textContent = STRINGS.stop;
+
+    const status = document.createElement("div");
+    status.className = "ytpds-status";
+
+    buttons.append(ascButton, descButton);
+    panel.append(title, buttons, stopButton, status);
+    document.body.appendChild(panel);
+
+    const ui = {
+      setStatus(text) {
+        status.textContent = text;
+      },
+      setRunning(running) {
+        panel.dataset.running = String(running);
+        ascButton.disabled = running;
+        descButton.disabled = running;
+      },
+      updateVisibility() {
+        panel.hidden = currentPlaylistId() === null;
+        if (panel.hidden) status.textContent = "";
+      },
+    };
+
+    ascButton.addEventListener("click", () => runSort("asc", ui));
+    descButton.addEventListener("click", () => runSort("desc", ui));
+    stopButton.addEventListener("click", () => {
+      state.stopRequested = true;
+    });
+
+    return ui;
+  }
+
+  function start() {
+    injectStyles();
+    const ui = buildPanel();
+    ui.updateVisibility();
+    window.addEventListener("yt-navigate-finish", () => ui.updateVisibility());
+  }
+
+  if (document.body) {
+    start();
+    return;
+  }
+  document.addEventListener("DOMContentLoaded", start, { once: true });
+})();
