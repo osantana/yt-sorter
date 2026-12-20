@@ -23,13 +23,40 @@
     return results;
   }
 
+  // Approximate: months as 30 days, years as 365. Only relative ranking
+  // matters, so coarse granularity ("2 years ago") is fine.
+  const AGE_UNIT_SECONDS = {
+    second: 1,
+    minute: 60,
+    hour: 3600,
+    day: 86400,
+    week: 604800,
+    month: 2592000,
+    year: 31536000,
+  };
+
+  function parseRelativeAge(text) {
+    const match = text.match(/(\d+)\s+(second|minute|hour|day|week|month|year)s?\s+ago/);
+    if (match === null) return null;
+    return Number(match[1]) * AGE_UNIT_SECONDS[match[2]];
+  }
+
   function toPlaylistItem(renderer) {
     const lengthSeconds = renderer.lengthSeconds == null ? null : Number(renderer.lengthSeconds);
+    const percentWatched =
+      collectByKey(renderer, "percentDurationWatched").map(Number).find(Number.isFinite) ?? 0;
+    const timeText = [
+      ...(renderer.videoInfo?.runs ?? []).map((run) => run.text),
+      renderer.publishedTimeText?.simpleText ?? "",
+    ].join(" ");
     return {
       videoId: renderer.videoId ?? null,
       setVideoId: renderer.setVideoId ?? null,
       lengthSeconds: Number.isFinite(lengthSeconds) ? lengthSeconds : null,
+      percentWatched,
+      ageSeconds: parseRelativeAge(timeText),
       title: renderer.title?.runs?.[0]?.text ?? "",
+      channel: renderer.shortBylineText?.runs?.[0]?.text ?? "",
     };
   }
 
@@ -107,6 +134,41 @@
     return sorted;
   }
 
+  function sortByWatched(items) {
+    const sorted = [...items];
+    sorted.sort((a, b) => b.percentWatched - a.percentWatched);
+    return sorted;
+  }
+
+  function sortByChannel(items) {
+    const sorted = [...items];
+    sorted.sort((a, b) => a.channel.localeCompare(b.channel, undefined, { sensitivity: "base" }));
+    return sorted;
+  }
+
+  // Groups videos by channel, channels with the most recently published video
+  // first, newest first inside each group. Unknown ages go last.
+  function sortByChannelRecency(items) {
+    const newestByChannel = new Map();
+    for (const entry of items) {
+      const age = entry.ageSeconds ?? Infinity;
+      const current = newestByChannel.get(entry.channel);
+      if (current === undefined || age < current) newestByChannel.set(entry.channel, age);
+    }
+    const sorted = [...items];
+    sorted.sort((a, b) => {
+      const aChannelAge = newestByChannel.get(a.channel);
+      const bChannelAge = newestByChannel.get(b.channel);
+      if (aChannelAge !== bChannelAge) return aChannelAge < bChannelAge ? -1 : 1;
+      if (a.channel !== b.channel) return a.channel.localeCompare(b.channel);
+      const aAge = a.ageSeconds ?? Infinity;
+      const bAge = b.ageSeconds ?? Infinity;
+      if (aAge !== bAge) return aAge < bAge ? -1 : 1;
+      return 0;
+    });
+    return sorted;
+  }
+
   function planMoves(currentIds, targetIds) {
     const current = [...currentIds];
     const moves = [];
@@ -131,6 +193,10 @@
     extractHiddenVideoCount,
     isLoadIncomplete,
     sortByDuration,
+    sortByWatched,
+    sortByChannel,
+    sortByChannelRecency,
+    parseRelativeAge,
     planMoves,
   };
 });

@@ -3,8 +3,17 @@ const assert = require("node:assert/strict");
 
 const lib = require("../src/lib.js");
 
-function item(setVideoId, lengthSeconds, videoId = `video-${setVideoId}`) {
-  return { videoId, setVideoId, lengthSeconds, title: `Title ${setVideoId}` };
+function item(setVideoId, lengthSeconds, extra = {}) {
+  return {
+    videoId: `video-${setVideoId}`,
+    setVideoId,
+    lengthSeconds,
+    percentWatched: 0,
+    ageSeconds: null,
+    channel: "",
+    title: `Title ${setVideoId}`,
+    ...extra,
+  };
 }
 
 function applyMoves(currentIds, moves) {
@@ -49,6 +58,48 @@ test("sortByDuration does not mutate its input", () => {
   assert.deepEqual(items.map((entry) => entry.setVideoId), ["a", "b"]);
 });
 
+test("sortByWatched orders most watched first, unwatched last, stable", () => {
+  const items = [item("a", 10), item("b", 10, { percentWatched: 100 }), item("c", 10, { percentWatched: 40 }), item("d", 10)];
+  assert.deepEqual(lib.sortByWatched(items).map((entry) => entry.setVideoId), ["b", "c", "a", "d"]);
+});
+
+test("sortByChannel groups videos by channel alphabetically, stable within channel", () => {
+  const items = [
+    item("a", 10, { channel: "zebra" }),
+    item("b", 10, { channel: "Alpha" }),
+    item("c", 10, { channel: "Zebra" }),
+    item("d", 10, { channel: "alpha" }),
+  ];
+  assert.deepEqual(lib.sortByChannel(items).map((entry) => entry.setVideoId), ["b", "d", "a", "c"]);
+});
+
+test("parseRelativeAge converts relative text to seconds", () => {
+  assert.equal(lib.parseRelativeAge("3 years ago"), 3 * 31536000);
+  assert.equal(lib.parseRelativeAge("Streamed 2 weeks ago"), 2 * 604800);
+  assert.equal(lib.parseRelativeAge("1,234 views · 5 months ago"), 5 * 2592000);
+  assert.equal(lib.parseRelativeAge("1 day ago"), 86400);
+  assert.equal(lib.parseRelativeAge("no date here"), null);
+});
+
+test("sortByChannelRecency groups channels by their newest video, newest channel first", () => {
+  const items = [
+    item("a", 10, { channel: "Old", ageSeconds: 31536000 }),
+    item("b", 10, { channel: "Fresh", ageSeconds: 2592000 }),
+    item("c", 10, { channel: "Old", ageSeconds: 86400 }),
+    item("d", 10, { channel: "Fresh", ageSeconds: 604800 }),
+  ];
+  // Old's newest video (1 day) beats Fresh's newest (1 week); newest first inside groups.
+  assert.deepEqual(lib.sortByChannelRecency(items).map((entry) => entry.setVideoId), ["c", "a", "d", "b"]);
+});
+
+test("sortByChannelRecency sends unknown ages to the end", () => {
+  const items = [
+    item("a", 10, { channel: "Unknown" }),
+    item("b", 10, { channel: "Dated", ageSeconds: 31536000 }),
+  ];
+  assert.deepEqual(lib.sortByChannelRecency(items).map((entry) => entry.setVideoId), ["b", "a"]);
+});
+
 test("planMoves returns no moves for an already sorted playlist", () => {
   assert.deepEqual(lib.planMoves(["a", "b", "c"], ["a", "b", "c"]), []);
 });
@@ -81,7 +132,17 @@ test("extractItemsAndContinuation collects nested renderers and the continuation
   const response = {
     contents: {
       wrapper: [
-        { playlistVideoRenderer: { videoId: "v1", setVideoId: "s1", lengthSeconds: "61", title: { runs: [{ text: "One" }] } } },
+        {
+          playlistVideoRenderer: {
+            videoId: "v1",
+            setVideoId: "s1",
+            lengthSeconds: "61",
+            title: { runs: [{ text: "One" }] },
+            shortBylineText: { runs: [{ text: "Channel One" }] },
+            videoInfo: { runs: [{ text: "1,234 views" }, { text: " · " }, { text: "2 years ago" }] },
+            thumbnailOverlays: [{ thumbnailOverlayResumePlaybackRenderer: { percentDurationWatched: 55 } }],
+          },
+        },
         { playlistVideoRenderer: { videoId: "v2", setVideoId: "s2" } },
         { continuationItemRenderer: { continuationEndpoint: { continuationCommand: { token: "next-token" } } } },
       ],
@@ -90,8 +151,16 @@ test("extractItemsAndContinuation collects nested renderers and the continuation
   const { items, continuation } = lib.extractItemsAndContinuation(response);
   assert.equal(continuation, "next-token");
   assert.deepEqual(items, [
-    { videoId: "v1", setVideoId: "s1", lengthSeconds: 61, title: "One" },
-    { videoId: "v2", setVideoId: "s2", lengthSeconds: null, title: "" },
+    {
+      videoId: "v1",
+      setVideoId: "s1",
+      lengthSeconds: 61,
+      percentWatched: 55,
+      ageSeconds: 63072000,
+      title: "One",
+      channel: "Channel One",
+    },
+    { videoId: "v2", setVideoId: "s2", lengthSeconds: null, percentWatched: 0, ageSeconds: null, title: "", channel: "" },
   ]);
 });
 

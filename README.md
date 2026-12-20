@@ -37,10 +37,16 @@ no build step and no dependencies).
 1. Sign in to YouTube and open a playlist page you can edit, e.g.
    `https://www.youtube.com/playlist?list=WL` (Watch Later).
 2. A **Sort by duration** panel appears in the bottom-right corner.
-3. Click **Shortest first** or **Longest first**.
+3. Click a sort: **Shortest first**, **Longest first**, **Most watched** (by watch
+   progress, 100% → 0%), or **By channel** (groups videos by channel; channels with the
+   most recently published video come first, newest first inside each group).
 4. Wait for the progress indicator to finish. The page reloads with the playlist reordered.
 
 **Stop** interrupts a sort in progress; moves already applied are kept.
+
+The panel also offers **Remove unavailable** — it finds the deleted/private entries via the
+API (even when YouTube hides them from the page), lists them, and removes them after a
+confirmation dialog. This cannot be undone.
 
 ## Limitations
 
@@ -69,7 +75,7 @@ make test
 ## Submitting pull requests
 
 1. Create a feature branch from `main`.
-2. Keep commits small, with messages starting with an imperative verb (Fix, Add, Change, Rename, Refactor, Update, etc.).
+2. Keep commits small, with messages starting with an imperative verb (Fix, Add, Change, …).
 3. Run `make test` and make sure it passes.
 4. Open a pull request with enough context for review — small, focused PRs only.
 

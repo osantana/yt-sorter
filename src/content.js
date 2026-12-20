@@ -14,9 +14,11 @@
   // reachable from a MAIN-world content script, so a future locale switch only
   // has to replace this table (see README).
   const STRINGS = {
-    panelTitle: "Sort by duration",
+    panelTitle: "Sort by:",
     shortestFirst: "Shortest first",
     longestFirst: "Longest first",
+    mostWatchedFirst: "Most watched",
+    byChannel: "By channel",
     stop: "Stop",
     checkingUnavailable: "Checking for unavailable videos…",
     noUnavailable: "No unavailable videos found.",
@@ -93,7 +95,8 @@
         "X-Origin": location.origin,
         "X-Goog-AuthUser": String(getYtConfig("SESSION_INDEX") ?? "0"),
       },
-      body: JSON.stringify({ context, ...payload }),
+      // hl forced to English so relative dates ("3 years ago") parse reliably.
+      body: JSON.stringify({ context: { ...context, client: { ...context.client, hl: "en" } }, ...payload }),
     });
     if (!response.ok) {
       const error = new SorterError(STRINGS.requestFailed(response.status));
@@ -165,7 +168,7 @@
     await editPlaylist(playlistId, action);
   }
 
-  async function runSort(direction, ui) {
+  async function runSort(sortItems, ui) {
     const playlistId = currentPlaylistId();
     if (playlistId === null || state.running) return;
 
@@ -181,7 +184,7 @@
       }
       if (items.some((item) => item.setVideoId === null)) throw new SorterError(STRINGS.notEditable);
 
-      const target = lib.sortByDuration(items, direction);
+      const target = sortItems(items);
       const moves = lib.planMoves(
         items.map((item) => item.setVideoId),
         target.map((item) => item.setVideoId),
@@ -275,11 +278,11 @@
         font-weight: 700;
       }
       .ytpds-buttons {
-        display: flex;
+        display: grid;
+        grid-template-columns: 1fr 1fr;
         gap: 8px;
       }
       .ytpds-button {
-        flex: 1;
         padding: 6px 8px;
         border: none;
         border-radius: 8px;
@@ -328,13 +331,19 @@
     const buttons = document.createElement("div");
     buttons.className = "ytpds-buttons";
 
-    const ascButton = document.createElement("button");
-    ascButton.className = "ytpds-button";
-    ascButton.textContent = STRINGS.shortestFirst;
-
-    const descButton = document.createElement("button");
-    descButton.className = "ytpds-button";
-    descButton.textContent = STRINGS.longestFirst;
+    const sorters = [
+      [STRINGS.shortestFirst, (items) => lib.sortByDuration(items, "asc")],
+      [STRINGS.longestFirst, (items) => lib.sortByDuration(items, "desc")],
+      [STRINGS.mostWatchedFirst, (items) => lib.sortByWatched(items)],
+      [STRINGS.byChannel, (items) => lib.sortByChannelRecency(items)],
+    ];
+    const sortButtons = sorters.map(([text, sortItems]) => {
+      const button = document.createElement("button");
+      button.className = "ytpds-button";
+      button.textContent = text;
+      button.addEventListener("click", () => runSort(sortItems, ui));
+      return button;
+    });
 
     const removeButton = document.createElement("button");
     removeButton.className = "ytpds-button ytpds-remove";
@@ -347,7 +356,7 @@
     const status = document.createElement("div");
     status.className = "ytpds-status";
 
-    buttons.append(ascButton, descButton);
+    buttons.append(...sortButtons);
     panel.append(title, buttons, removeButton, stopButton, status);
     document.body.appendChild(panel);
 
@@ -357,8 +366,7 @@
       },
       setRunning(running) {
         panel.dataset.running = String(running);
-        ascButton.disabled = running;
-        descButton.disabled = running;
+        for (const button of sortButtons) button.disabled = running;
         removeButton.disabled = running;
       },
       updateVisibility() {
@@ -367,8 +375,6 @@
       },
     };
 
-    ascButton.addEventListener("click", () => runSort("asc", ui));
-    descButton.addEventListener("click", () => runSort("desc", ui));
     removeButton.addEventListener("click", () => runRemoveUnavailable(ui));
     stopButton.addEventListener("click", () => {
       state.stopRequested = true;
