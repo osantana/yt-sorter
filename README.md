@@ -79,6 +79,17 @@ make test
 3. Run `make test` and make sure it passes.
 4. Open a pull request with enough context for review — small, focused PRs only.
 
+## Credits
+
+Created by [Osvaldo Santana Neto](https://github.com/osantana), developed in pair with
+[Claude Code](https://claude.com/claude-code).
+
+## License
+
+Released under the [Anti-Capitalist Software License v1.4](LICENSE) — free for
+individuals, non-profits, educational institutions, and worker-owned organizations.
+See [anticapitalist.software](https://anticapitalist.software/) for details.
+
 ## Deployment
 
 The extension is distributed through the Chrome Web Store:
